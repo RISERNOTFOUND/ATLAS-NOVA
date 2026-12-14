@@ -17,6 +17,8 @@ import aiohttp
 import discord
 from discord.ext import commands, tasks
 
+import config as settings  # FEATURE_FEEDS gate (see Announce.__init__)
+
 from common import checks, ui
 from common.config import Module, Option
 from common.timeparse import get_tz, parse_duration, parse_hhmm, parse_when, tz_name
@@ -87,6 +89,10 @@ class Announce(commands.Cog, name="Announcements"):
         self.db = bot.db
         self.session = None
         self.twitch_token = (None, 0)
+        # Feeds share this cog/extension with announcements, so FEATURE_FEEDS
+        # gates feeds here (loop, config module, commands) instead of gating
+        # the whole extension in bot.py — announcements must stay available.
+        self.feeds_enabled = bool(getattr(settings, "FEATURE_FEEDS", True))
         bot.db.migrate("announce_001", """
             CREATE TABLE IF NOT EXISTS announcements (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL,
                 content TEXT NOT NULL, as_embed INTEGER DEFAULT 1, kind TEXT NOT NULL, at_time TEXT, weekday TEXT, interval_minutes INTEGER, tz TEXT,
@@ -98,15 +104,17 @@ class Announce(commands.Cog, name="Announcements"):
         bot.registry.register(Module("announcements", "Announcements", "📣", "Scheduled and recurring announcements.", [
             Option("timezone", "Default timezone", "tz", "Asia/Kolkata"),
         ], default_enabled=True))
-        bot.registry.register(Module("feeds", "Creator feeds", "📡", "YouTube uploads, RSS feeds and optional Twitch live alerts.", [
-            Option("default_channel", "Default feed channel", "channel", None),
-            Option("check_minutes", "Check every (minutes)", "int", 10, "", 5, 120),
-        ]))
+        if self.feeds_enabled:
+            bot.registry.register(Module("feeds", "Creator feeds", "📡", "YouTube uploads, RSS feeds and optional Twitch live alerts.", [
+                Option("default_channel", "Default feed channel", "channel", None),
+                Option("check_minutes", "Check every (minutes)", "int", 10, "", 5, 120),
+            ]))
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20), headers={"User-Agent": "ATLAS-Bot/1.0 (+Discord community bot)"})
         self.announce_loop.start()
-        self.feed_loop.start()
+        if self.feeds_enabled:
+            self.feed_loop.start()
 
     async def cog_unload(self):
         self.announce_loop.cancel()
@@ -336,11 +344,20 @@ class Announce(commands.Cog, name="Announcements"):
     async def before_feeds(self):
         await self.bot.wait_until_ready()
 
+    async def _feeds_off(self, ctx):
+        """Reply that feeds are globally disabled; True when the caller must stop."""
+        if self.feeds_enabled:
+            return False
+        await ui.reply(ctx, embed=ui.err("Creator feeds are disabled on this bot (FEATURE_FEEDS=false). Announcements still work — remove FEATURE_FEEDS=false from .env and restart ATLAS to use feeds."))
+        return True
+
     @commands.group(name="feeds", aliases=["feed"], invoke_without_command=True)
     @commands.guild_only()
     @checks.admin_only()
     async def feeds(self, ctx):
         """Creator feeds: add youtube/rss/twitch, list, remove, health."""
+        if await self._feeds_off(ctx):
+            return
         rows = self.db.fetchall("SELECT * FROM feeds WHERE guild_id=?", (ctx.guild.id,))
         lines = [f"`#{r['id']}` {'🟢' if r['enabled'] else '⚫'} **{r['kind']}** {r['label'] or r['source']} → <#{r['channel_id']}>" + (f" ⚠️ {r['failures']} failures" if r["failures"] else "") for r in rows]
         e = ui.embed("📡 Feeds", "\n".join(lines) or "No feeds yet.")
@@ -351,6 +368,8 @@ class Announce(commands.Cog, name="Announcements"):
 
     @feeds.command(name="add")
     async def feeds_add(self, ctx, kind: str, channel: discord.TextChannel, source: str, *, label: str = ""):
+        if await self._feeds_off(ctx):
+            return
         kind = kind.casefold()
         if kind == "youtube":
             m = YT_RE.search(source)
@@ -381,21 +400,29 @@ class Announce(commands.Cog, name="Announcements"):
 
     @feeds.command(name="remove")
     async def feeds_remove(self, ctx, fid: int):
+        if await self._feeds_off(ctx):
+            return
         n = self.db.execute("DELETE FROM feeds WHERE guild_id=? AND id=?", (ctx.guild.id, fid)).rowcount
         await ui.reply(ctx, embed=ui.ok("Removed.") if n else ui.err("No such feed."))
 
     @feeds.command(name="ping")
     async def feeds_ping(self, ctx, fid: int, role: discord.Role = None):
+        if await self._feeds_off(ctx):
+            return
         n = self.db.execute("UPDATE feeds SET ping_role=? WHERE guild_id=? AND id=?", (role.id if role else None, ctx.guild.id, fid)).rowcount
         await ui.reply(ctx, embed=ui.ok("Updated.") if n else ui.err("No such feed."))
 
     @feeds.command(name="template")
     async def feeds_template(self, ctx, fid: int, *, template: str = ""):
+        if await self._feeds_off(ctx):
+            return
         n = self.db.execute("UPDATE feeds SET template=? WHERE guild_id=? AND id=?", (template[:500] or None, ctx.guild.id, fid)).rowcount
         await ui.reply(ctx, embed=ui.ok("Template updated." if template else "Template reset.") if n else ui.err("No such feed."))
 
     @feeds.command(name="health")
     async def feeds_health(self, ctx):
+        if await self._feeds_off(ctx):
+            return
         rows = self.db.fetchall("SELECT * FROM feeds WHERE guild_id=?", (ctx.guild.id,))
         lines = []
         for r in rows:
