@@ -155,3 +155,85 @@ def test_feeds_default_when_config_absent(monkeypatch, tmp_path):
     cog, fake_bot = make_announce_cog(monkeypatch, tmp_path, feeds="absent")
     assert cog.feeds_enabled is True
     assert "feeds" in fake_bot.registry.modules
+
+
+# ------------------------------------------------- every feeds handler, gated
+class ExplodingDB:
+    """DB stand-in that fails the test if any operation is attempted."""
+
+    def __init__(self):
+        self.ops = []
+
+    def _boom(self, op):
+        self.ops.append(op)
+        raise AssertionError(f"disabled feeds handler attempted a DB operation: {op}")
+
+    def fetchall(self, *a, **k):
+        self._boom("fetchall")
+
+    def fetchone(self, *a, **k):
+        self._boom("fetchone")
+
+    def execute(self, *a, **k):
+        self._boom("execute")
+
+    def insert(self, *a, **k):
+        self._boom("insert")
+
+    def migrate(self, *a, **k):
+        self._boom("migrate")
+
+
+FEEDS_HANDLERS = {
+    "feeds": lambda cog, ctx: type(cog).feeds.callback(cog, ctx),
+    "feeds add": lambda cog, ctx: type(cog).feeds_add.callback(
+        cog, ctx, "rss", types.SimpleNamespace(id=7), "https://example.com/feed.xml"),
+    "feeds remove": lambda cog, ctx: type(cog).feeds_remove.callback(cog, ctx, 999),
+    "feeds ping": lambda cog, ctx: type(cog).feeds_ping.callback(cog, ctx, 999),
+    "feeds template": lambda cog, ctx: type(cog).feeds_template.callback(cog, ctx, 999),
+    "feeds health": lambda cog, ctx: type(cog).feeds_health.callback(cog, ctx),
+}
+
+
+@pytest.mark.parametrize("handler_name", list(FEEDS_HANDLERS))
+def test_feeds_off_every_handler_exits_via_guard_without_db(monkeypatch, tmp_path, handler_name):
+    """FEATURE_FEEDS=false: `feeds` and all five subcommands must stop at the
+    disabled guard — one explanatory reply, zero database operations."""
+    cog, _fake_bot = make_announce_cog(monkeypatch, tmp_path, feeds=False)
+    cog.db = ExplodingDB()  # any DB operation from here on fails the test
+    ctx = types.SimpleNamespace(reply=ReplySink(), guild=types.SimpleNamespace(id=1))
+
+    asyncio.run(FEEDS_HANDLERS[handler_name](cog, ctx))
+
+    assert cog.db.ops == []
+    assert len(ctx.reply.calls) == 1
+    description = ctx.reply.calls[0]["embed"].description or ""
+    assert "disabled" in description and "FEATURE_FEEDS=false" in description
+
+
+def test_feeds_guard_passes_through_when_enabled(monkeypatch, tmp_path):
+    cog, _fake_bot = make_announce_cog(monkeypatch, tmp_path, feeds=True)
+    ctx = types.SimpleNamespace(reply=ReplySink(), guild=types.SimpleNamespace(id=1))
+    assert asyncio.run(cog._feeds_off(ctx)) is False
+    assert ctx.reply.calls == []
+
+
+def test_announcements_still_work_when_feeds_disabled(monkeypatch, tmp_path):
+    """Disabling feeds must not take announcements down with it: the parent
+    `announce` command still replies normally and its loop still starts."""
+    cog, _fake_bot = make_announce_cog(monkeypatch, tmp_path, feeds=False)
+    cog.db = ExplodingDB()  # the announce group callback needs no DB
+    ctx = types.SimpleNamespace(reply=ReplySink(), guild=types.SimpleNamespace(id=1))
+
+    async def go():
+        await type(cog).announce.callback(cog, ctx)
+        assert len(ctx.reply.calls) == 1
+        assert "Announcements" in (ctx.reply.calls[0]["embed"].title or "")
+        await cog.cog_load()
+        try:
+            assert cog.announce_loop._task is not None
+            assert cog.feed_loop._task is None
+        finally:
+            await cog.cog_unload()
+
+    asyncio.run(go())
