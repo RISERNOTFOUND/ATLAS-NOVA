@@ -2700,8 +2700,10 @@ async def atlas_setup_hook():
             "atlas_ext.onboarding": bool(getattr(_cfg, "FEATURE_ONBOARDING", True)),
             "atlas_ext.statsx": bool(getattr(_cfg, "FEATURE_ANALYTICS", True)),
             "atlas_ext.engagement": bool(getattr(_cfg, "FEATURE_ENGAGEMENT", True)),
-            "atlas_ext.logging": bool(getattr(_cfg, "FEATURE_LOGGING", True)),
-            "atlas_ext.feeds": bool(getattr(_cfg, "FEATURE_FEEDS", True)),
+            "atlas_ext.logs": bool(getattr(_cfg, "FEATURE_LOGGING", True)),
+            # FEATURE_FEEDS is gated inside the Announce cog: feeds share
+            # atlas_ext.announce with announcements, so an extension-level
+            # gate here would also disable announcements.
             "atlas_ext.voice": False,  # TTS/voice is handled exclusively by NOVA
         }
     except Exception:
