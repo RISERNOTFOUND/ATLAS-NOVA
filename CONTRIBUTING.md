@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve ATLAS & NOVA (built by RISERNOTFOUND).
+Thanks for helping improve ATLAS & NOVA ).
 
 1. Fork, create a venv, `pip install -r requirements.txt pytest pytest-asyncio`.
 2. Run tests: `pytest -q tests` (they work on a temporary copy; your data is never touched).
